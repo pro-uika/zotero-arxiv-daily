@@ -7,7 +7,6 @@ import calendar
 from datetime import datetime, timezone
 import multiprocessing
 import os
-from queue import Empty
 import re
 from tempfile import TemporaryDirectory
 import time
@@ -45,14 +44,18 @@ def _download_file(url: str, path: str) -> None:
 
 
 def _run_in_subprocess(
-    result_queue: Any,
+    result_sender: Any,
     func: Callable[..., T | None],
     args: tuple[Any, ...],
 ) -> None:
     try:
-        result_queue.put(("ok", func(*args)))
+        result_sender.send(("ok", func(*args)))
     except Exception as exc:
-        result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+        try:
+            result_sender.send(("error", f"{type(exc).__name__}: {exc}"))
+        except Exception:
+            # Pipe is broken; nothing more to report.
+            pass
 
 
 def _run_with_hard_timeout(
@@ -63,32 +66,39 @@ def _run_with_hard_timeout(
     operation: str,
     paper_title: str,
 ) -> T | None:
+    # NOTE: multiprocessing.Queue()/Lock() create POSIX semaphores under
+    # /dev/shm, which is not writable in this container ([Errno 13]).
+    # Pipe() uses socketpair instead, so it works here while keeping the
+    # killable subprocess-based hard timeout.
     start_methods = multiprocessing.get_all_start_methods()
     context = multiprocessing.get_context("fork" if "fork" in start_methods else start_methods[0])
-    result_queue = context.Queue()
-    process = context.Process(target=_run_in_subprocess, args=(result_queue, func, args))
+    parent_conn, child_conn = context.Pipe()
+    process = context.Process(target=_run_in_subprocess, args=(child_conn, func, args))
     process.start()
+    child_conn.close()
 
     try:
-        status, payload = result_queue.get(timeout=timeout)
-    except Empty:
-        if process.is_alive():
-            process.kill()
+        if not parent_conn.poll(timeout):
+            if process.is_alive():
+                process.kill()
+            process.join(5)
+            logger.warning(f"{operation} timed out for {paper_title} after {timeout} seconds")
+            return None
+
+        try:
+            status, payload = parent_conn.recv()
+        except (EOFError, OSError):
+            status, payload = ("error", "subprocess closed without result")
+
         process.join(5)
-        result_queue.close()
-        result_queue.join_thread()
-        logger.warning(f"{operation} timed out for {paper_title} after {timeout} seconds")
+
+        if status == "ok":
+            return payload
+
+        logger.warning(f"{operation} failed for {paper_title}: {payload}")
         return None
-
-    process.join(5)
-    result_queue.close()
-    result_queue.join_thread()
-
-    if status == "ok":
-        return payload
-
-    logger.warning(f"{operation} failed for {paper_title}: {payload}")
-    return None
+    finally:
+        parent_conn.close()
 
 
 def _extract_text_from_pdf_worker(pdf_url: str) -> str:
